@@ -1,0 +1,1126 @@
+<?php
+declare(strict_types=1);
+/**
+ * ─────────────────────────────────────────────────────────────────
+ *  ESCARO · encrypted PHP + SQLite escrow ledger (single file)
+ *  PHP 8.1+ · no dependencies · SQLite auto-created in ./data
+ * ─────────────────────────────────────────────────────────────────
+ */
+
+/* ═════════════════ 1 · CONFIG — EDIT ME ═════════════════ */
+
+const APP_KEY = 'CHANGE-ME-into-a-long-random-string-at-least-32-chars!'; // changing later makes stored ciphertext unreadable
+const DB_FILE = __DIR__ . '/data/escaro.sqlite';
+const FIRST_USER_IS_ADMIN = true;   // first registered account becomes the Desk (admin)
+const WEBHOOK_SECRET = '';          // TODO: set when wiring your real payment processor webhook
+
+const CURRENCIES = ['USD','EUR','GBP','CAD','AUD','USDT','BTC'];
+
+/* Placeholder links — also editable later in Desk → Settings */
+const DEFAULT_SETTINGS = [
+    'site_name'     => 'Escaro',
+    'tagline'       => 'Encrypted escrow ledger',
+    'fee_pct'       => '2.5',
+    'currency'      => 'USD',
+    'support_email' => 'support@your-domain.example',
+    // TODO: your real processor checkout URL. Tokens: {amount} {currency} {code}
+    'payment_link'  => 'https://YOUR-PAYMENT-PROVIDER.example/checkout?amount={amount}&currency={currency}&ref={code}',
+    // TODO: your public domain. Token: {code}
+    'verify_link'   => 'https://YOUR-DOMAIN.example/index.php?page=verify&code={code}',
+];
+
+/* ═════════════════ 2 · CORE ═════════════════ */
+
+error_reporting(E_ALL); ini_set('display_errors','0');
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header("Content-Security-Policy: frame-ancestors 'none'");
+header('Referrer-Policy: same-origin');
+
+session_name('escaro_sess');
+session_set_cookie_params(['httponly'=>true,'samesite'=>'Lax',
+    'secure'=>(!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS']!=='off')]);
+session_start();
+
+function db(): PDO {
+    static $pdo = null;
+    if ($pdo) return $pdo;
+    $dir = dirname(DB_FILE);
+    if (!is_dir($dir)) {
+        mkdir($dir, 0775, true);
+        @file_put_contents($dir.'/.htaccess', "Require all denied\n");
+        @file_put_contents($dir.'/index.html', '');
+    }
+    $pdo = new PDO('sqlite:'.DB_FILE);
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+    $pdo->exec('PRAGMA journal_mode=WAL');
+    $pdo->exec("CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, email TEXT, pass TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user', created TEXT NOT NULL, fail INTEGER DEFAULT 0, locked_until INTEGER DEFAULT 0)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS deals(
+        id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, creator_id INTEGER NOT NULL,
+        creator_role TEXT NOT NULL, counter_id INTEGER, counter_name TEXT, counter_email TEXT,
+        amount REAL NOT NULL, currency TEXT NOT NULL, fee_pct REAL NOT NULL,
+        item TEXT, status TEXT NOT NULL DEFAULT 'awaiting_payment',
+        payment_ref TEXT, created TEXT NOT NULL, updated TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS events(
+        id INTEGER PRIMARY KEY, deal_id INTEGER NOT NULL, actor TEXT, action TEXT, created TEXT)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS disputes(
+        id INTEGER PRIMARY KEY, deal_id INTEGER NOT NULL, opened_by TEXT, reason TEXT,
+        status TEXT DEFAULT 'open', resolution TEXT, created TEXT, resolved_at TEXT)");
+    $st = $pdo->prepare("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)");
+    foreach (DEFAULT_SETTINGS as $k=>$v) $st->execute([$k,$v]);
+    return $pdo;
+}
+
+/* helpers */
+function e(?string $s): void { echo htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+function esc(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+function go(string $u): never { header('Location: '.$u); exit; }
+function now(): string { return gmdate('Y-m-d H:i:s'); }
+function app_url(string $qs = ''): string {
+    // $_SERVER['SCRIPT_NAME'] gets the exact path of this file, 
+    // e.g., /escarow/index.php or /index.php
+    $base = $_SERVER['SCRIPT_NAME'] ?? '/index.php';
+    
+    // Fallback if the server resolves to a directory (e.g. /escarow/)
+    if (substr($base, -1) === '/') {
+        $base .= 'index.php';
+    }
+
+    // Clean up hash fragments (so it becomes #auth, not ?#auth)
+    if ($qs !== '' && substr($qs, 0, 1) === '#') {
+        return $base . $qs;
+    }
+
+    return $base . ($qs !== '' ? '?' . $qs : '');
+}
+
+function abs_url(): string {
+    // Only used for the copy/share links users send to others
+    $proto = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $host  = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $base  = $_SERVER['SCRIPT_NAME'] ?? '/index.php';
+    if (substr($base, -1) === '/') $base .= 'index.php';
+    
+    return $proto . '://' . $host . $base;
+}
+function setting(string $k, ?string $fb=null): ?string {
+    $st = db()->prepare("SELECT v FROM settings WHERE k=?"); $st->execute([$k]);
+    $v = $st->fetchColumn();
+    return ($v===false || $v===null || $v==='') ? $fb : $v;
+}
+function set_setting(string $k, string $v): void {
+    $st = db()->prepare("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v");
+    $st->execute([$k,$v]);
+}
+function csrf(): string { if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32)); return $_SESSION['csrf']; }
+function csrf_field(): string { return '<input type="hidden" name="csrf" value="'.csrf().'">'; }
+function csrf_check(): void { if (!hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf'] ?? '')) { http_response_code(419); exit('Invalid session token.'); } }
+function flash_set(string $t, string $m): void { $_SESSION['flash'] = [$t,$m]; }
+function flash_get(): ?array { if (!empty($_SESSION['flash'])) { $f=$_SESSION['flash']; unset($_SESSION['flash']); return $f; } return null; }
+
+/* AES-256-GCM field encryption (tamper-evident) */
+function enc(string $plain): string {
+    if ($plain==='') return '';
+    $key = hash('sha256', APP_KEY, true); $iv = random_bytes(12); $tag = '';
+    $ct = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+    return base64_encode($iv.$tag.$ct);
+}
+function dec(?string $blob): string {
+    if (!$blob) return '';
+    $raw = base64_decode($blob, true);
+    if ($raw===false || strlen($raw)<29) return '';
+    $pt = openssl_decrypt(substr($raw,28), 'aes-256-gcm', hash('sha256', APP_KEY, true),
+        OPENSSL_RAW_DATA, substr($raw,0,12), substr($raw,12,16));
+    return $pt===false ? '' : $pt;
+}
+
+/* auth */
+function current_user(): ?array {
+    if (empty($_SESSION['uid'])) return null;
+    static $u = false;
+    if ($u===false) { $st=db()->prepare("SELECT * FROM users WHERE id=?"); $st->execute([$_SESSION['uid']]); $u = $st->fetch() ?: null; }
+    return $u;
+}
+function is_admin(?array $u): bool { return $u && $u['role']==='admin'; }
+function require_user(): array { $u=current_user(); if(!$u){ flash_set('error','Sign in to do that.'); go(app_url()); } return $u; }
+
+/* deals */
+function gen_code(): string {
+    $A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    do {
+        $s=''; for($i=0;$i<8;$i++) $s .= $A[random_int(0,strlen($A)-1)];
+        $code = 'ESC-'.substr($s,0,4).'-'.substr($s,4,4);
+        $st=db()->prepare("SELECT 1 FROM deals WHERE code=?"); $st->execute([$code]);
+    } while ($st->fetchColumn());
+    return $code;
+}
+function deal_by_code(string $code): ?array {
+    $st=db()->prepare("SELECT d.*, u.username creator_username, c.username counter_username
+        FROM deals d LEFT JOIN users u ON u.id=d.creator_id LEFT JOIN users c ON c.id=d.counter_id WHERE d.code=?");
+    $st->execute([$code]); $d=$st->fetch(); return $d ?: null;
+}
+function side_of(array $d, ?array $u): ?string {
+    if (!$u) return null;
+    if ((int)$d['creator_id']===(int)$u['id']) return $d['creator_role'];
+    if ($d['counter_id'] && (int)$d['counter_id']===(int)$u['id']) return $d['creator_role']==='buyer' ? 'seller' : 'buyer';
+    return null;
+}
+function party_names(array $d): array { // [buyer, seller]
+    $cr = $d['creator_username'] ?? '—';
+    $co = $d['counter_username'] ?? ($d['counter_name'] !== '' ? $d['counter_name'].' (invited)' : 'seat open');
+    return $d['creator_role']==='buyer' ? [$cr,$co] : [$co,$cr];
+}
+function log_event(int $dealId, string $actor, string $action): void {
+    $p=db()->prepare("INSERT INTO events(deal_id,actor,action,created) VALUES(?,?,?,?)");
+    $p->execute([$dealId,$actor,$action,now()]);
+    db()->prepare("UPDATE deals SET updated=? WHERE id=?")->execute([now(),$dealId]);
+}
+const ALL_STATUSES = ['awaiting_payment','paid','delivered','released','refunded','disputed','cancelled'];
+function status_meta(string $s): array {
+    return ['awaiting_payment'=>['Awaiting funding','st-await'], 'paid'=>['Held in escrow','st-held'],
+        'delivered'=>['Delivered · pending release','st-delivered'], 'released'=>['Released · complete','st-released'],
+        'refunded'=>['Refunded to buyer','st-refunded'], 'disputed'=>['Under dispute','st-disputed'],
+        'cancelled'=>['Cancelled','st-cancelled']][$s] ?? [$s,''];
+}
+function money(float $n, string $cur): string {
+    $sym=['USD'=>'$','EUR'=>'€','GBP'=>'£','CAD'=>'C$','AUD'=>'A$'];
+    $f=number_format($n,2);
+    return isset($sym[$cur]) ? $sym[$cur].$f : $f.' '.$cur;
+}
+function mask_name(?string $s): string { $s=trim((string)$s); return $s==='' ? '—' : mb_substr($s,0,1).str_repeat('•',min(6,max(3,mb_strlen($s)-1))); }
+function render_tpl(string $tpl, array $vars): string {
+    $m=[]; foreach ($vars as $k=>$v) $m['{'.$k.'}']=(string)$v; return strtr($tpl,$m);
+}
+
+/* ═════════════════ 3 · WEBHOOK STUB (real processor goes here later) ═════════════════ */
+if (($_GET['page'] ?? '')==='webhook') {
+    $code=$_POST['code']??''; $status=$_POST['status']??''; $sig=$_POST['sig']??'';
+    $ok = WEBHOOK_SECRET!=='' && hash_equals(hash_hmac('sha256', $code.'|'.$status, WEBHOOK_SECRET), $sig);
+    if ($ok && ($d=deal_by_code($code))) {
+        if ($status==='paid' && $d['status']==='awaiting_payment') {
+            db()->prepare("UPDATE deals SET status='paid', updated=? WHERE id=?")->execute([now(),$d['id']]);
+            log_event($d['id'],'processor webhook','payment_confirmed');
+        }
+        if ($status==='released' && $d['status']==='delivered') {
+            db()->prepare("UPDATE deals SET status='released', updated=? WHERE id=?")->execute([now(),$d['id']]);
+            log_event($d['id'],'processor webhook','funds_released');
+        }
+    }
+    http_response_code($ok?200:403); exit($ok?'ok':'bad signature');
+}
+
+/* ═════════════════ 4 · POST ROUTER ═════════════════ */
+if ($_SERVER['REQUEST_METHOD']==='POST') {
+    csrf_check();
+    $act = $_POST['action'] ?? '';
+
+    if ($act==='register') {
+        $un=trim($_POST['username']??''); $em=trim($_POST['email']??''); $pw=$_POST['password']??'';
+        if (!preg_match('/^[A-Za-z0-9_.-]{3,24}$/',$un)) { flash_set('error','Username: 3–24 letters, digits, _ . -'); go(app_url('#auth')); }
+        if (strlen($pw)<8) { flash_set('error','Password must be at least 8 characters.'); go(app_url('#auth')); }
+        if ($em!=='' && !filter_var($em,FILTER_VALIDATE_EMAIL)) { flash_set('error','That email does not look valid.'); go(app_url('#auth')); }
+        $st=db()->prepare("SELECT 1 FROM users WHERE username=?"); $st->execute([$un]);
+        if ($st->fetchColumn()) { flash_set('error','That username is taken.'); go(app_url('#auth')); }
+        $count=(int)db()->query("SELECT COUNT(*) FROM users")->fetchColumn();
+        $role=(FIRST_USER_IS_ADMIN && $count===0) ? 'admin' : 'user';
+        db()->prepare("INSERT INTO users(username,email,pass,role,created) VALUES(?,?,?,?,?)")
+            ->execute([$un,$em,password_hash($pw,PASSWORD_DEFAULT),$role,now()]);
+        session_regenerate_id(true); $_SESSION['uid']=(int)db()->lastInsertId();
+        flash_set('ok', $role==='admin' ? 'Welcome, Desk operator. You run this ledger now.' : 'Account created. Welcome to the ledger.');
+        go(app_url());
+    }
+
+    if ($act==='login') {
+        $un=trim($_POST['username']??''); $pw=$_POST['password']??'';
+        $st=db()->prepare("SELECT * FROM users WHERE username=?"); $st->execute([$un]); $u=$st->fetch();
+        if ($u) {
+            if ((int)$u['locked_until']>time()) { flash_set('error','Too many attempts. Locked for '.ceil(((int)$u['locked_until']-time())/60).' min.'); go(app_url('#auth')); }
+            if (password_verify($pw,$u['pass'])) {
+                db()->prepare("UPDATE users SET fail=0, locked_until=0 WHERE id=?")->execute([$u['id']]);
+                session_regenerate_id(true); $_SESSION['uid']=(int)$u['id'];
+                flash_set('ok','Signed in as '.$u['username'].'.'); go(app_url());
+            }
+            $fail=(int)$u['fail']+1;
+            db()->prepare("UPDATE users SET fail=?, locked_until=? WHERE id=?")->execute([$fail, $fail>=5 ? time()+900 : 0, $u['id']]);
+        }
+        flash_set('error','Bad credentials. After 5 misses the account locks for 15 minutes.');
+        go(app_url('#auth'));
+    }
+
+    if ($act==='logout') { session_destroy(); go(app_url()); }
+
+    if ($act==='deal_create') {
+        $u=require_user();
+        $amount=round((float)($_POST['amount']??0),2);
+        $cur=in_array($_POST['currency']??'',CURRENCIES,true)?$_POST['currency']:setting('currency','USD');
+        $role=($_POST['my_role']??'')==='seller'?'seller':'buyer';
+        $item=trim($_POST['item']??''); $cname=trim($_POST['counter_name']??''); $cemail=trim($_POST['counter_email']??'');
+        if ($amount<=0 || $amount>100000000) { flash_set('error','Enter a real amount.'); go(app_url('page=new')); }
+        if ($item==='' || mb_strlen($item)>2000) { flash_set('error','Describe the item under escrow.'); go(app_url('page=new')); }
+        if ($cemail!=='' && !filter_var($cemail,FILTER_VALIDATE_EMAIL)) { flash_set('error','Counterparty email looks invalid.'); go(app_url('page=new')); }
+        $fee=(float)setting('fee_pct','2.5');
+        $code=gen_code();
+        db()->prepare("INSERT INTO deals(code,creator_id,creator_role,counter_name,counter_email,amount,currency,fee_pct,item,status,created,updated)
+            VALUES(?,?,?,?,?,?,?,?,?,'awaiting_payment',?,?)")
+            ->execute([$code,$u['id'],$role,$cname,enc($cemail),$amount,$cur,$fee,enc($item),now(),now()]);
+        $id=(int)db()->lastInsertId();
+        log_event($id,$u['username'],'created');
+        flash_set('ok','Deal '.$code.' opened. Share its link with the counterparty.');
+        go(app_url('page=deal&code='.$code));
+    }
+
+    if (in_array($act,['claim_seat','mark_paid','mark_delivered','confirm_release','open_dispute','cancel_deal'],true)) {
+        $u=require_user();
+        $d=deal_by_code(trim($_POST['code']??''));
+        if (!$d) { flash_set('error','Deal not found.'); go(app_url()); }
+        $back=app_url('page=deal&code='.$d['code']);
+        $side=side_of($d,$u); $id=(int)$d['id'];
+
+        if ($act==='claim_seat' && !$d['counter_id'] && (int)$d['creator_id']!==(int)$u['id']) {
+            db()->prepare("UPDATE deals SET counter_id=?, updated=? WHERE id=?")->execute([$u['id'],now(),$id]);
+            log_event($id,$u['username'],'counter_claimed');
+            flash_set('ok','Seat claimed — you are now the '.($d['creator_role']==='buyer'?'seller':'buyer').'.');
+        }
+        if ($act==='mark_paid' && $side==='buyer' && $d['status']==='awaiting_payment') {
+            db()->prepare("UPDATE deals SET status='paid', payment_ref=?, updated=? WHERE id=?")
+                ->execute([enc(trim($_POST['ref']??'')),now(),$id]);
+            log_event($id,$u['username'],'payment_confirmed');
+            flash_set('ok','Funds marked as held in escrow.');
+        }
+        if ($act==='mark_delivered' && $side==='seller' && $d['status']==='paid') {
+            db()->prepare("UPDATE deals SET status='delivered', updated=? WHERE id=?")->execute([now(),$id]);
+            log_event($id,$u['username'],'delivery_marked');
+            flash_set('ok','Delivery recorded. Waiting for the buyer to release.');
+        }
+        if ($act==='confirm_release' && $side==='buyer' && $d['status']==='delivered') {
+            db()->prepare("UPDATE deals SET status='released', updated=? WHERE id=?")->execute([now(),$id]);
+            log_event($id,$u['username'],'funds_released');
+            flash_set('ok','Funds released to the seller. Deal complete.');
+        }
+        if ($act==='open_dispute' && $side!==null && in_array($d['status'],['awaiting_payment','paid','delivered'],true)) {
+            $reason=trim($_POST['reason']??'');
+            if (mb_strlen($reason)<10) { flash_set('error','Give the Desk at least a sentence.'); go($back); }
+            db()->prepare("UPDATE deals SET status='disputed', updated=? WHERE id=?")->execute([now(),$id]);
+            db()->prepare("INSERT INTO disputes(deal_id,opened_by,reason,created) VALUES(?,?,?,?)")
+                ->execute([$id,$u['username'],enc($reason),now()]);
+            log_event($id,$u['username'],'dispute_opened');
+            flash_set('error','Dispute opened. The Desk has been notified.');
+        }
+        if ($act==='cancel_deal' && (int)$d['creator_id']===(int)$u['id'] && $d['status']==='awaiting_payment') {
+            db()->prepare("UPDATE deals SET status='cancelled', updated=? WHERE id=?")->execute([now(),$id]);
+            log_event($id,$u['username'],'deal_cancelled');
+            flash_set('ok','Deal cancelled before funding.');
+        }
+        go($back);
+    }
+
+    if (in_array($act,['admin_status','admin_resolve','admin_settings'],true)) {
+        $u=require_user();
+        if (!is_admin($u)) { flash_set('error','Desk only.'); go(app_url()); }
+
+        if ($act==='admin_status') {
+            $d=deal_by_code(trim($_POST['code']??'')); $ns=$_POST['status']??'';
+            if ($d && in_array($ns,ALL_STATUSES,true)) {
+                db()->prepare("UPDATE deals SET status=?, updated=? WHERE id=?")->execute([$ns,now(),$d['id']]);
+                log_event((int)$d['id'],'desk','admin_status');
+                flash_set('ok',$d['code'].' → '.$ns);
+            }
+            go(app_url('page=admin'));
+        }
+        if ($act==='admin_resolve') {
+            $did=(int)($_POST['dispute_id']??0); $out=$_POST['outcome']??'';
+            $st=db()->prepare("SELECT * FROM disputes WHERE id=? AND status='open'"); $st->execute([$did]); $dp=$st->fetch();
+            if ($dp && in_array($out,['release','refund'],true)) {
+                $ns = $out==='release' ? 'released' : 'refunded';
+                db()->prepare("UPDATE deals SET status=?, updated=? WHERE id=?")->execute([$ns,now(),$dp['deal_id']]);
+                db()->prepare("UPDATE disputes SET status='resolved', resolution=?, resolved_at=? WHERE id=?")
+                    ->execute($out==='release' ? ['released to seller',now(),$did] : ['refunded to buyer',now(),$did]);
+                log_event((int)$dp['deal_id'],'desk','dispute_resolved');
+                flash_set('ok','Dispute resolved: '.$ns.'.');
+            }
+            go(app_url('page=admin'));
+        }
+        if ($act==='admin_settings') {
+            $allowed=['site_name','tagline','fee_pct','currency','support_email','payment_link','verify_link'];
+            foreach ($allowed as $k) {
+                if (!isset($_POST[$k])) continue;
+                $v=trim($_POST[$k]);
+                if ($k==='fee_pct') { $v=(string)max(0,min(25,(float)$v)); }
+                if ($k==='currency' && !in_array($v,CURRENCIES,true)) continue;
+                set_setting($k,$v);
+            }
+            flash_set('ok','Settings saved.'); go(app_url('page=admin'));
+        }
+    }
+}
+
+/* ═════════════════ 5 · SHARED CHROME ═════════════════ */
+
+function seal(int $s=40): void { ?>
+<svg class="seal" viewBox="0 0 72 72" width="<?=$s?>" height="<?=$s?>" aria-hidden="true">
+  <circle cx="36" cy="36" r="34" fill="none" stroke="currentColor" stroke-width="1.6"/>
+  <circle cx="36" cy="36" r="29.5" fill="none" stroke="currentColor" stroke-width=".8" stroke-dasharray="2.4 3.2"/>
+  <path d="M36 17c-5.2 3.5-10.4 4.4-13.6 4.6 0 13.2 4.8 23.4 13.6 28.6 8.8-5.2 13.6-15.4 13.6-28.6-3.2-.2-8.4-1.1-13.6-4.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+  <circle cx="36" cy="32.6" r="3.7" fill="currentColor"/>
+  <path d="M36 35.2l2.8 9h-5.6z" fill="currentColor"/>
+</svg><?php }
+
+function tline(string $status, bool $mini=false): void {
+    $steps=['Funded','Delivered','Released'];
+    $idx=['awaiting_payment'=>0,'paid'=>1,'delivered'=>2,'released'=>3,'refunded'=>3,'disputed'=>1,'cancelled'=>-1][$status] ?? -1;
+    echo '<div class="tline'.($mini?' mini':'').'">';
+    foreach ($steps as $i=>$lbl) {
+        $cls = $i<$idx ? 'done' : ($i===$idx ? 'now' : '');
+        echo '<div class="tstep '.$cls.'"><i></i><span>'.esc($lbl).'</span></div>';
+    }
+    echo '</div>';
+}
+
+function html_head(string $title): void { $site=esc(setting('site_name','Escaro')); ?>
+<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title><?=esc($title)?> · <?=$site?></title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 72 72'%3E%3Ccircle cx='36' cy='36' r='32' fill='%230a1e18' stroke='%23c9a02e' stroke-width='3'/%3E%3Ccircle cx='36' cy='31' r='6' fill='%23c9a02e'/%3E%3Cpath d='M36 35l5 15h-10z' fill='%23c9a02e'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..900;1,9..144,300..900&family=IBM+Plex+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+ --ink:#0a1e18;--ink2:#0f2a21;--paper:#f5efe0;--paper2:#ece3cc;--pline:#cfc3a2;
+ --green:#1d6f4b;--green-d:#0f4a31;--gold:#c9a02e;--gold-l:#e8c96a;--red:#96352a;--slate:#2d5a74;--mut:#7c7150;
+ --disp:'Fraunces',Georgia,serif;--body:'Public Sans',system-ui,sans-serif;--mono:'IBM Plex Mono',ui-monospace,monospace}
+html{scroll-behavior:smooth}
+body{font-family:var(--body);color:#efe9d6;background:var(--ink);min-height:100vh;background-image:
+ radial-gradient(1100px 520px at 85% -8%,rgba(201,160,46,.10),transparent 60%),
+ radial-gradient(900px 620px at -10% 108%,rgba(29,111,75,.28),transparent 60%);background-attachment:fixed}
+body::before{content:'';position:fixed;inset:-10%;z-index:0;pointer-events:none;background:
+ repeating-radial-gradient(circle at 18% 22%,rgba(245,239,224,.030) 0 1px,transparent 1px 13px),
+ repeating-radial-gradient(circle at 82% 78%,rgba(245,239,224,.024) 0 1px,transparent 1px 17px);
+ animation:drift 140s linear infinite alternate}
+@keyframes drift{to{transform:translate3d(-1.5%,-1%,0) scale(1.04)}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.wrap{max-width:1160px;margin:0 auto;padding:0 22px;position:relative;z-index:1}
+.mono{font-family:var(--mono)} a{color:inherit}
+::selection{background:var(--gold);color:var(--ink)}
+
+/* masthead */
+.mast{position:sticky;top:0;z-index:50;background:rgba(10,30,24,.9);backdrop-filter:blur(9px);
+ border-bottom:1px solid rgba(201,160,46,.4);box-shadow:0 1px 0 rgba(201,160,46,.15),0 12px 30px -18px #000}
+.mast-in{display:flex;align-items:center;gap:16px;padding:11px 22px;max-width:1160px;margin:0 auto;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:12px;text-decoration:none}
+.brand .seal{color:var(--gold)}
+.brand b{font-family:var(--disp);font-weight:640;font-size:22px;letter-spacing:.05em;color:#f7f1de;display:block;line-height:1}
+.brand small{font-family:var(--mono);font-size:9px;letter-spacing:.32em;color:#b3a77f;text-transform:uppercase}
+.nav{margin-left:auto;display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.nlink{font:600 11.5px/1 var(--body);letter-spacing:.12em;text-transform:uppercase;color:#d9d2b8;
+ padding:9px 12px;border-radius:4px;text-decoration:none;background:none;border:0;cursor:pointer;transition:.2s}
+.nlink:hover{color:#f7f1de;background:rgba(201,160,46,.14)}
+.nlink.gold{color:var(--gold-l)}
+.chip{font-family:var(--mono);font-size:10px;letter-spacing:.14em;border:1px solid rgba(201,160,46,.4);
+ color:#d9c98a;padding:7px 11px;border-radius:999px;display:inline-flex;gap:7px;align-items:center;white-space:nowrap}
+.chip .dot{width:6px;height:6px;border-radius:50%;background:#57c98a;animation:blink 2.4s infinite}
+@keyframes blink{50%{opacity:.35}}
+
+/* panels & paper */
+.panel{background:linear-gradient(180deg,#f7f1e2,#ede5d0);color:#241f12;border:1px solid var(--pline);
+ border-radius:10px;box-shadow:inset 0 1px 0 rgba(255,255,255,.65),0 26px 60px -30px rgba(0,0,0,.8);position:relative}
+.panel::before{content:'';position:absolute;inset:7px;border:1px solid rgba(154,122,28,.28);border-radius:6px;pointer-events:none}
+.panel>.pad{padding:30px 34px;position:relative;z-index:1}
+.lbl{font-family:var(--mono);font-size:9.5px;letter-spacing:.24em;text-transform:uppercase;color:var(--mut)}
+.rule{border:0;border-top:1px solid #d9cda9;margin:22px 0}
+
+/* stamps */
+.stamp{display:inline-block;font-family:var(--mono);font-weight:600;font-size:10.5px;letter-spacing:.16em;
+ text-transform:uppercase;padding:7px 11px 6px;border:2px solid;border-radius:3px;transform:rotate(-2.5deg);
+ position:relative;white-space:nowrap;background:rgba(255,255,255,.35)}
+.stamp::after{content:'';position:absolute;inset:2px;border:1px solid;opacity:.45;border-radius:1px}
+.stamp.xl{font-size:13.5px;padding:12px 18px;transform:rotate(-3deg)}
+.st-await{color:#8a6a14;border-color:#8a6a14}.st-held,.st-released{color:#175c3c;border-color:#175c3c}
+.st-delivered{color:var(--slate);border-color:var(--slate)}.st-disputed{color:var(--red);border-color:var(--red)}
+.st-refunded{color:#4c5a63;border-color:#4c5a63}.st-cancelled{color:#77705e;border-color:#77705e}
+
+/* tickets */
+.ticket{display:grid;grid-template-columns:198px 1fr;background:linear-gradient(180deg,#f7f1e2,#ebe2ca);
+ color:#241f12;text-decoration:none;border:1px solid var(--pline);border-radius:10px;overflow:hidden;
+ box-shadow:0 20px 42px -24px rgba(0,0,0,.75);transition:transform .25s,box-shadow .25s;position:relative}
+.ticket:hover{transform:translateY(-4px);box-shadow:0 30px 54px -24px rgba(0,0,0,.85)}
+.tstub{border-right:2px dashed #c6b98f;padding:18px 16px;display:flex;flex-direction:column;gap:9px;
+ align-items:flex-start;position:relative;background:rgba(201,160,46,.08)}
+.tstub::before,.tstub::after{content:'';position:absolute;right:-10px;width:18px;height:18px;border-radius:50%;
+ background:var(--ink);border:1px solid var(--pline)}
+.tstub::before{top:-10px}.tstub::after{bottom:-10px}
+.tcode{font-family:var(--mono);font-weight:600;font-size:13px;letter-spacing:.06em;color:#15352a}
+.tamount{font-family:var(--disp);font-weight:600;font-size:23px;color:#1d4b33;line-height:1}
+.tbody{padding:16px 20px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.titem{font-size:14px;font-weight:600;color:#2a2415;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tsub{font-size:12.5px;color:#6f664a}
+.tfoot{display:flex;justify-content:space-between;font-family:var(--mono);font-size:10.5px;color:#8a7f5d;letter-spacing:.06em}
+.tfoot .go{color:#175c3c;font-weight:600}
+.ticket:hover .tfoot .go{letter-spacing:.14em;transition:.25s}
+
+/* timeline */
+.tline{display:flex;position:relative;padding:6px 0 2px}
+.tline::before{content:'';position:absolute;top:16px;left:12%;right:12%;height:2px;background:#d3c69f}
+.tstep{flex:1;text-align:center;position:relative}
+.tstep i{width:20px;height:20px;border-radius:50%;border:2px solid #b3a67f;background:#f3ecd9;display:inline-block;position:relative;z-index:1;transition:.3s}
+.tstep span{display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:#8a7f5d;margin-top:7px}
+.tstep.done i{background:var(--green);border-color:var(--green)}
+.tstep.done i::after{content:'✓';position:absolute;inset:0;color:#f2ecd9;font:700 11px/16px var(--body);text-align:center}
+.tstep.done span{color:#175c3c}
+.tstep.now i{border-color:var(--gold);box-shadow:0 0 0 0 rgba(201,160,46,.55);animation:pulse 1.9s infinite}
+.tstep.now span{color:#8a6a14;font-weight:600}
+@keyframes pulse{70%{box-shadow:0 0 0 9px rgba(201,160,46,0)}100%{box-shadow:0 0 0 0 rgba(201,160,46,0)}}
+.tline.mini .tstep span{display:none}.tline.mini::before{top:11px}.tline.mini i{width:14px;height:14px}
+.tline.mini .tstep.done i::after{font-size:8px;line-height:11px}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;font:600 12px/1 var(--body);
+ letter-spacing:.12em;text-transform:uppercase;padding:13px 20px;border-radius:6px;border:1px solid;cursor:pointer;
+ text-decoration:none;position:relative;overflow:hidden;transition:transform .16s,box-shadow .2s}
+.btn:active{transform:translateY(1px)}
+.btn::after{content:'';position:absolute;top:0;bottom:0;width:45%;left:0;background:linear-gradient(100deg,transparent,rgba(255,255,255,.3),transparent);transform:translateX(-180%) skewX(-15deg);transition:transform .55s}
+.btn:hover::after{transform:translateX(340%) skewX(-15deg)}
+.btn-green{background:linear-gradient(180deg,#217a52,#155a3a);border-color:#0d3d27;color:#f6f0dd;box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 10px 22px -12px rgba(13,61,39,.9)}
+.btn-green:hover{transform:translateY(-1px)}
+.btn-gold{background:linear-gradient(180deg,#d8b246,#b58c22);border-color:#7c6114;color:#241c05;box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 10px 22px -12px rgba(124,97,20,.9)}
+.btn-gold:hover{transform:translateY(-1px)}
+.btn-danger{background:linear-gradient(180deg,#b04a37,#8f3323);border-color:#5f2015;color:#fbeee7}
+.btn-line{background:transparent;border-color:#3c5a4c;color:#d9d2b8}
+.btn-line:hover{border-color:var(--gold);color:#f0e6c4}
+.btn-paper{background:transparent;border-color:#8d805c;color:#4a4128}
+.btn-paper:hover{background:rgba(201,160,46,.12)}
+.btn.sm{padding:9px 13px;font-size:10.5px}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+.btn[disabled]::after{display:none}
+
+/* forms */
+.field{display:flex;flex-direction:column;gap:6px}
+.inp{font:500 14.5px var(--body);color:#241f12;background:#fbf6e8;border:1px solid #c2b58f;border-radius:6px;
+ padding:11px 13px;width:100%;transition:border-color .2s,box-shadow .2s}
+.inp:focus{outline:none;border-color:var(--green);box-shadow:0 0 0 3px rgba(29,111,75,.16)}
+textarea.inp{resize:vertical;min-height:84px}
+.frow{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.frow3{display:grid;grid-template-columns:1.2fr .8fr 1fr;gap:16px}
+@media(max-width:640px){.frow,.frow3{grid-template-columns:1fr}}
+.copy-btn{font:600 9.5px var(--mono);letter-spacing:.14em;text-transform:uppercase;background:rgba(201,160,46,.14);
+ color:#7c6114;border:1px solid rgba(154,122,28,.5);border-radius:4px;padding:6px 9px;cursor:pointer;transition:.2s}
+.copy-btn:hover{background:rgba(201,160,46,.3)}
+.copy-btn.ok{background:#175c3c;color:#eaf3ec;border-color:#175c3c}
+
+/* type & landing */
+.eyebrow{font-family:var(--mono);font-size:10.5px;letter-spacing:.32em;text-transform:uppercase;color:var(--gold)}
+h1.disp{font-family:var(--disp);font-weight:560;font-size:clamp(2.3rem,4.7vw,3.9rem);line-height:1.04;color:#f7f1de;margin:16px 0 18px}
+h1.disp em{font-style:italic;color:var(--gold);font-weight:470}
+.lede{color:#c6bfa3;font-size:16px;line-height:1.7;max-width:58ch}
+h2.disp{font-family:var(--disp);font-weight:580;font-size:clamp(1.5rem,2.6vw,2.1rem);color:#f5efdc}
+.open-grid{display:grid;grid-template-columns:1.12fr .88fr;gap:56px;align-items:center;padding:70px 0 60px}
+@media(max-width:920px){.open-grid{grid-template-columns:1fr;gap:44px}}
+.statline{display:flex;gap:28px;flex-wrap:wrap;margin-top:32px}
+.stat{border-left:1px solid rgba(201,160,46,.45);padding-left:14px}
+.stat b{font-family:var(--mono);font-weight:600;font-size:24px;color:#f2ead0;display:block}
+.stat span{font-family:var(--mono);font-size:9px;letter-spacing:.26em;color:#8f8664;text-transform:uppercase}
+.cta-row{display:flex;gap:14px;margin-top:30px;flex-wrap:wrap}
+.sample-wrap{position:relative}
+.sheet{position:absolute;inset:0;background:#e2d8ba;border-radius:10px;transform:rotate(3.2deg) translate(12px,14px);opacity:.4;z-index:0}
+.sample{position:relative;z-index:1;transform:rotate(-2.6deg);transition:transform .5s cubic-bezier(.2,.8,.2,1)}
+.sample-wrap:hover .sample{transform:rotate(-.4deg) translateY(-7px)}
+.sample .pad{padding:26px 28px}
+.samp-row{display:flex;justify-content:space-between;align-items:flex-start;gap:14px}
+.samp-amt{font-family:var(--disp);font-weight:640;font-size:34px;color:#1d4b33;margin:8px 0 2px}
+.samp-meta{font-family:var(--mono);font-size:10.5px;color:#8a7f5d;letter-spacing:.05em;line-height:1.9}
+.sealmark{position:absolute;right:16px;bottom:8px;color:rgba(154,122,28,.22);transform:rotate(-14deg)}
+
+/* protocol rows */
+.proto{display:flex;gap:30px;padding:26px 8px;border-top:1px solid rgba(201,160,46,.22);align-items:baseline;transition:.25s}
+.proto:last-child{border-bottom:1px solid rgba(201,160,46,.22)}
+.proto:hover{background:rgba(201,160,46,.06);padding-left:20px}
+.proto .num{font-family:var(--disp);font-style:italic;font-size:42px;color:var(--gold);min-width:70px;transition:.25s;line-height:1}
+.proto:hover .num{color:var(--gold-l);transform:translateY(-2px)}
+.proto h3{font-family:var(--disp);font-size:20px;font-weight:600;color:#f2ecd9;margin-bottom:5px}
+.proto p{color:#b3ab8f;font-size:14px;line-height:1.65;max-width:62ch}
+.proto .tag{margin-left:auto;font-family:var(--mono);font-size:9px;letter-spacing:.22em;color:#8f8664;border:1px solid rgba(201,160,46,.35);padding:6px 9px;border-radius:999px;white-space:nowrap}
+@media(max-width:700px){.proto .tag{display:none}}
+
+/* auth */
+.auth-grid{display:grid;grid-template-columns:1fr 1.05fr;gap:48px;align-items:start;padding:60px 0 84px}
+@media(max-width:920px){.auth-grid{grid-template-columns:1fr}}
+.seclist{margin-top:26px;display:flex;flex-direction:column;gap:13px}
+.seclist li{list-style:none;display:flex;gap:12px;font-size:14px;color:#c6bfa3;line-height:1.5}
+.seclist li::before{content:'✓';font-family:var(--mono);color:var(--gold);font-weight:600}
+.seclist b{color:#efe9d6;font-weight:600}
+.tabs{display:flex;border-bottom:1px solid #c9bd9a}
+.tab{flex:1;font:600 11px var(--mono);letter-spacing:.2em;text-transform:uppercase;padding:14px;background:none;border:0;color:var(--mut);cursor:pointer;position:relative;transition:.2s}
+.tab.on{color:#1d4b33}
+.tab.on::after{content:'';position:absolute;left:14px;right:14px;bottom:-1px;height:2px;background:var(--gold)}
+.pane{display:none;padding:26px 28px 28px}
+.pane.on{display:block;animation:fadein .3s}
+@keyframes fadein{from{opacity:0;transform:translateY(6px)}}
+
+/* dashboard & deal page */
+.topbar{display:flex;align-items:center;gap:18px;padding:36px 0 22px;flex-wrap:wrap}
+.topbar h2{margin-right:auto}
+.rolechip{font-family:var(--mono);font-size:9px;letter-spacing:.22em;color:#241c05;background:linear-gradient(180deg,#d8b246,#b58c22);padding:5px 9px;border-radius:999px;text-transform:uppercase;vertical-align:middle;margin-left:10px}
+.deal-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:22px;padding-bottom:70px}
+@media(max-width:520px){.deal-grid{grid-template-columns:1fr}}
+.empty{border:2px dashed rgba(201,160,46,.4);border-radius:10px;padding:44px 30px;text-align:center;color:#b3ab8f;grid-column:1/-1}
+.deal-cols{display:grid;grid-template-columns:1.55fr .92fr;gap:24px;align-items:start;padding:38px 0 70px}
+@media(max-width:920px){.deal-cols{grid-template-columns:1fr}}
+.deal-head{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;flex-wrap:wrap}
+.bigcode{font-family:var(--mono);font-weight:600;font-size:clamp(20px,3vw,28px);letter-spacing:.06em;color:#15352a}
+.code-line{display:flex;align-items:center;gap:10px;margin-top:6px;flex-wrap:wrap}
+.deal-item{font-size:15px;line-height:1.6;color:#3a3221;background:rgba(201,160,46,.1);border-left:3px solid var(--gold);padding:12px 14px;border-radius:0 6px 6px 0;margin-top:18px}
+.actbox{border:1px solid #c9bd9a;border-radius:8px;padding:18px;background:rgba(255,255,255,.35);margin-top:20px}
+.actbox h4{font-family:var(--mono);font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--mut);margin-bottom:12px}
+.actrow{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.note{font-size:12.5px;color:#6f664a;line-height:1.55;margin-top:10px}
+.warn{color:var(--red)}
+.log{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+.log td{padding:9px 6px;border-top:1px solid #ddd2b3;vertical-align:top}
+.log td.t{font-family:var(--mono);font-size:10.5px;color:#8a7f5d;white-space:nowrap;width:1%}
+.log td.a{font-weight:600;color:#1d4b33}
+.box{padding:22px 24px}
+.box+.box{margin-top:18px}
+.box h4{font-family:var(--mono);font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--mut);margin-bottom:14px}
+.kv{display:flex;justify-content:space-between;gap:12px;font-size:13.5px;padding:7px 0;border-bottom:1px dotted #d3c69f}
+.kv:last-of-type{border:0}
+.kv b{font-family:var(--mono);font-weight:600}
+.copyline{display:flex;gap:8px;align-items:stretch;margin-top:8px}
+.copyline .inp{font-family:var(--mono);font-size:11px;padding:9px 10px}
+
+/* verify */
+.verify-wrap{max-width:640px;margin:56px auto 80px}
+.vresult{margin-top:24px}
+.vrow{display:grid;grid-template-columns:140px 1fr;gap:10px;padding:9px 0;border-bottom:1px dotted #d3c69f;font-size:14px}
+.vrow:last-child{border:0}
+.vrow span{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--mut);padding-top:3px}
+
+/* admin */
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th{font-family:var(--mono);font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--mut);text-align:left;padding:8px 10px;border-bottom:2px solid #c9bd9a}
+.tbl td{padding:10px;border-bottom:1px solid #ddd2b3;vertical-align:middle}
+.tbl tr:hover td{background:rgba(201,160,46,.08)}
+.tbl select.inp{width:auto;padding:7px 9px;font-size:12.5px}
+.banner{border:1px solid rgba(201,160,46,.55);background:rgba(201,160,46,.1);color:#f0e6c4;border-radius:8px;padding:16px 18px;font-size:13.5px;line-height:1.6;margin-bottom:22px}
+.banner b{color:var(--gold-l)}
+.banner.paper{background:rgba(201,160,46,.16);color:#4a3d15}
+.banner.paper b{color:#7c6114}
+.banner.red{background:rgba(150,53,42,.12);border-color:rgba(150,53,42,.5)}
+
+/* flash & reveal */
+.flash{position:fixed;top:76px;right:22px;z-index:90;max-width:350px;padding:14px 17px;border-radius:8px;
+ font:500 13px/1.5 var(--body);color:#f2ecd9;background:#123327;border:1px solid rgba(201,160,46,.5);
+ box-shadow:0 20px 44px -16px #000;animation:slidein .4s cubic-bezier(.2,.9,.3,1.2)}
+.flash.error{background:#3d1a13;border-color:#a63d2c}
+.flash.hide{opacity:0;transform:translateY(-10px);transition:.45s}
+@keyframes slidein{from{opacity:0;transform:translateX(22px)}}
+.reveal{opacity:0;transform:translateY(16px);transition:opacity .65s ease,transform .65s cubic-bezier(.2,.8,.2,1)}
+.reveal.in{opacity:1;transform:none}
+
+/* footer */
+.foot{border-top:1px solid rgba(201,160,46,.35);padding:42px 0 50px;color:#968e6d;font-size:12.5px;line-height:1.7;margin-top:10px}
+.foot-grid{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:36px}
+@media(max-width:760px){.foot-grid{grid-template-columns:1fr}}
+.foot h5{font-family:var(--mono);font-size:9.5px;letter-spacing:.26em;text-transform:uppercase;color:#b3a77f;margin-bottom:10px}
+.foot a{text-decoration:none;border-bottom:1px dotted rgba(201,160,46,.4)}
+.foot a:hover{color:#e8c96a}
+</style></head><body>
+<?php }
+
+function masthead(): void { $u=current_user(); $site=setting('site_name','Escaro'); ?>
+<header class="mast"><div class="mast-in">
+  <a class="brand" href="<?=esc(app_url())?>"><?php seal(38)?>
+    <span><b><?=esc($site)?></b><small><?=esc(setting('tagline','Encrypted escrow ledger'))?></small></span></a>
+  <nav class="nav">
+    <span class="chip"><span class="dot"></span><span id="utc-clock">--:-- UTC</span></span>
+    <span class="chip">AES-256-GCM</span>
+    <a class="nlink" href="<?=esc(app_url('page=verify'))?>">Verify</a>
+    <?php if ($u): ?>
+      <a class="nlink" href="<?=esc(app_url())?>">Dashboard</a>
+      <a class="nlink gold" href="<?=esc(app_url('page=new'))?>">+ New deal</a>
+      <?php if (is_admin($u)): ?><a class="nlink gold" href="<?=esc(app_url('page=admin'))?>">Desk</a><?php endif; ?>
+      <span class="chip"><?=esc($u['username'])?></span>
+      <form method="post" style="display:inline"><?=csrf_field()?><input type="hidden" name="action" value="logout">
+        <button class="nlink" type="submit">Sign out</button></form>
+    <?php else: ?>
+      <a class="nlink" href="<?=esc(app_url('#auth'))?>">Sign in</a>
+      <a class="nlink gold" href="<?=esc(app_url('#auth'))?>">Create account</a>
+    <?php endif; ?>
+  </nav>
+</div></header>
+<?php $f=flash_get(); if ($f): ?><div class="flash <?=esc($f[0])?>" id="flash"><?=esc($f[1])?></div><?php endif; ?>
+<?php }
+
+function page_foot(): void { ?>
+<footer class="foot"><div class="wrap foot-grid">
+  <div><?php seal(30)?><br><br>
+    Every deal field is encrypted with AES-256-GCM before it touches SQLite. Passwords are salted &amp; hashed.
+    Sessions carry rotating CSRF tokens; logins lock under brute force.</div>
+  <div><h5>Operator notes</h5>
+    <a href="<?=esc(app_url('page=admin'))?>">Desk &amp; settings</a><br>
+    <a href="<?=esc(app_url('page=verify'))?>">Public verification</a><br>
+    <a href="<?=esc(app_url('page=new'))?>">Open a deal</a></div>
+  <div><h5>Fine print</h5>
+    Independent escrow software. Wire a licensed payment processor and check your local regulations before moving real funds.</div>
+</div></footer>
+<script>
+(function(){
+ var ck=document.getElementById('utc-clock');
+ if(ck){var f=function(){ck.textContent=new Date().toISOString().slice(11,16)+' UTC';};f();setInterval(f,30000);}
+ var fl=document.getElementById('flash');
+ if(fl){setTimeout(function(){fl.classList.add('hide');setTimeout(function(){fl.remove();},500);},6000);}
+ document.querySelectorAll('.copy-btn').forEach(function(b){b.addEventListener('click',function(){
+   var t=document.querySelector(b.dataset.copy); if(!t)return;
+   var v=t.value!==undefined?t.value:t.textContent;
+   if(navigator.clipboard){navigator.clipboard.writeText(v);}
+   b.classList.add('ok');var o=b.textContent;b.textContent='✓ Copied';
+   setTimeout(function(){b.classList.remove('ok');b.textContent=o;},1400);});});
+ document.querySelectorAll('[data-tab]').forEach(function(t){t.addEventListener('click',function(){
+   var g=t.dataset.group;
+   document.querySelectorAll('[data-tab][data-group="'+g+'"]').forEach(function(x){x.classList.toggle('on',x===t);});
+   document.querySelectorAll('[data-pane][data-group="'+g+'"]').forEach(function(p){p.classList.toggle('on',p.dataset.pane===t.dataset.tab);});});});
+ function fmt(el,v){var d=parseInt(el.dataset.dec||'0',10),p=el.dataset.prefix||'',s=el.dataset.suffix||'';
+   return p+v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})+s;}
+ document.querySelectorAll('[data-count]').forEach(function(el){
+   var t=parseFloat(el.dataset.count||'0'),t0=performance.now(),dur=950;
+   function step(n){var k=Math.min(1,(n-t0)/dur),ease=1-Math.pow(1-k,3);
+     el.textContent=fmt(el,t*ease); if(k<1)requestAnimationFrame(step);}
+   requestAnimationFrame(step);});
+ if('IntersectionObserver' in window){var io=new IntersectionObserver(function(es){es.forEach(function(x){
+   if(x.isIntersecting){x.target.classList.add('in');io.unobserve(x.target);}});},{threshold:.12});
+   document.querySelectorAll('.reveal').forEach(function(el){io.observe(el);});}
+ else{document.querySelectorAll('.reveal').forEach(function(el){el.classList.add('in');});}
+})();
+</script></body></html>
+<?php }
+
+/* ═════════════════ 6 · PAGES ═════════════════ */
+
+$page = $_GET['page'] ?? 'home';
+$u = current_user();
+$siteCur = setting('currency','USD');
+$stats = [
+  'active'   => (int)db()->query("SELECT COUNT(*) FROM deals WHERE status IN('awaiting_payment','paid','delivered','disputed')")->fetchColumn(),
+  'held'     => (float)db()->query("SELECT COALESCE(SUM(amount),0) FROM deals WHERE status IN('paid','delivered','disputed')")->fetchColumn(),
+  'settled'  => (int)db()->query("SELECT COUNT(*) FROM deals WHERE status IN('released','refunded')")->fetchColumn(),
+];
+
+/* ── public verification ── */
+if ($page==='verify') {
+    $q=trim($_GET['code'] ?? $_POST['q'] ?? '');
+    $found = $q!=='' ? deal_by_code($q) : null;
+    html_head('Verify a deal'); masthead(); ?>
+<div class="wrap verify-wrap reveal in">
+  <p class="eyebrow">Public verification desk</p>
+  <h1 class="disp" style="font-size:clamp(1.9rem,3.4vw,2.6rem)">Anyone can check a deal. <em>Nobody</em> can fake one.</h1>
+  <div class="panel" style="margin-top:26px"><div class="pad">
+    <form method="get"><input type="hidden" name="page" value="verify">
+      <div class="field"><label class="lbl" for="q">Deal code</label>
+        <div class="actrow"><input class="inp mono" id="q" name="q" placeholder="ESC-0000-XX00" value="<?=esc($q)?>" style="flex:1;min-width:200px">
+        <button class="btn btn-green" type="submit">Verify</button></div></div>
+    </form>
+    <?php if ($q!==''): ?>
+      <?php if ($found): $m=status_meta($found['status']); [$b,$s]=party_names($found); ?>
+      <div class="vresult">
+        <div class="deal-head" style="margin-bottom:18px">
+          <span class="bigcode"><?=esc($found['code'])?></span>
+          <span class="stamp xl <?=esc($m[1])?>"><?=esc($m[0])?></span>
+        </div>
+        <div class="vrow"><span>Buyer</span><b><?=esc(mask_name($b))?></b></div>
+        <div class="vrow"><span>Seller</span><b><?=esc(mask_name($s))?></b></div>
+        <div class="vrow"><span>Amount</span><b class="mono"><?=esc(money((float)$found['amount'],$found['currency']))?></b></div>
+        <div class="vrow"><span>Opened (UTC)</span><b class="mono"><?=esc($found['created'])?></b></div>
+        <div class="vrow"><span>Last movement</span><b class="mono"><?=esc($found['updated'])?></b></div>
+        <p class="note">Item details stay sealed — only the two parties can decrypt them. Identities are masked on purpose.</p>
+      </div>
+      <?php else: ?>
+      <div class="banner red" style="margin-top:20px"><b>No deal found</b> for code “<?=esc($q)?>”. Check the code with the party who sent it.</div>
+      <?php endif; ?>
+    <?php endif; ?>
+  </div></div>
+</div>
+<?php page_foot(); exit;
+}
+
+/* ── new deal form ── */
+if ($page==='new') {
+    $u=require_user();
+    html_head('New deal'); masthead(); ?>
+<div class="wrap" style="max-width:760px;padding-top:44px;padding-bottom:80px">
+  <p class="eyebrow">Open an escrow</p>
+  <h1 class="disp" style="font-size:clamp(1.8rem,3vw,2.5rem)">Write the deal into the ledger.</h1>
+  <div class="panel reveal in" style="margin-top:24px"><div class="pad">
+    <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="deal_create">
+      <div class="frow3">
+        <div class="field"><label class="lbl">Amount</label><input class="inp mono" type="number" name="amount" step="0.01" min="0.01" required></div>
+        <div class="field"><label class="lbl">Currency</label><select class="inp" name="currency">
+          <?php foreach (CURRENCIES as $c): ?><option value="<?=$c?>" <?=($c===$siteCur?'selected':'')?>><?=$c?></option><?php endforeach; ?></select></div>
+        <div class="field"><label class="lbl">My seat</label><select class="inp" name="my_role">
+          <option value="buyer">I am the buyer</option><option value="seller">I am the seller</option></select></div>
+      </div>
+      <div class="field" style="margin-top:16px"><label class="lbl">Item under escrow (encrypted at rest)</label>
+        <textarea class="inp" name="item" required placeholder="What changes hands — serial numbers, condition, delivery terms…"></textarea></div>
+      <div class="frow" style="margin-top:16px">
+        <div class="field"><label class="lbl">Counterparty name</label><input class="inp" name="counter_name" placeholder="Who sits across the table"></div>
+        <div class="field"><label class="lbl">Counterparty email (encrypted)</label><input class="inp" name="counter_email" placeholder="optional"></div>
+      </div>
+      <p class="note">Desk fee: <b class="mono"><?=esc(setting('fee_pct','2.5'))?>%</b>, deducted on release. After creating, you'll get a share link — the counterparty claims their seat from it.</p>
+      <div class="actrow" style="margin-top:18px"><button class="btn btn-gold" type="submit">Seal &amp; open deal →</button></div>
+    </form>
+  </div></div>
+</div>
+<?php page_foot(); exit;
+}
+
+/* ── deal detail ── */
+if ($page==='deal') {
+    $d=deal_by_code(trim($_GET['code']??''));
+    html_head($d?$d['code']:'Deal not found'); masthead();
+    if (!$d): ?>
+      <div class="wrap" style="padding:80px 0;text-align:center"><p class="eyebrow">404</p>
+      <h1 class="disp">No such deal on this ledger.</h1>
+      <a class="btn btn-line" href="<?=esc(app_url('page=verify'))?>" style="margin-top:18px">Try the verify desk</a></div>
+    <?php else:
+      $side=side_of($d,$u); $isAdmin=is_admin($u);
+      $m=status_meta($d['status']); [$buyer,$seller]=party_names($d);
+      $fee=round((float)$d['amount']*(float)$d['fee_pct']/100,2);
+      $itemPlain=($side||$isAdmin)?dec($d['item']):'';
+      $refPlain=($side||$isAdmin)?dec($d['payment_ref']):'';
+      $ev=db()->prepare("SELECT * FROM events WHERE deal_id=? ORDER BY id DESC"); $ev->execute([$d['id']]); $events=$ev->fetchAll();
+      $EVT=['created'=>'Deal created','counter_claimed'=>'Counterparty seat claimed','payment_confirmed'=>'Payment confirmed — funds held',
+        'delivery_marked'=>'Delivery marked by seller','funds_released'=>'Funds released to seller','dispute_opened'=>'Dispute opened',
+        'deal_cancelled'=>'Deal cancelled','admin_status'=>'Status set by the Desk','dispute_resolved'=>'Dispute resolved by the Desk'];
+      $pay=render_tpl(setting('payment_link',''),['amount'=>number_format((float)$d['amount'],2,'.',''),'currency'=>$d['currency'],'code'=>$d['code']]);
+      $payReady=!str_contains($pay,'YOUR-');
+      $verify = str_contains((string)setting('verify_link',''), 'YOUR-')
+          ? abs_url().'?page=verify&code='.$d['code']   // not configured yet → use real current domain
+          : render_tpl(setting('verify_link',''),['code'=>$d['code']]);
+      $share = abs_url().'?page=deal&code='.$d['code'];
+      $EVT_LABELS=$EVT; ?>
+<div class="wrap deal-cols">
+  <div class="panel reveal in"><div class="pad">
+    <div class="deal-head">
+      <div><div class="lbl">Deal code</div>
+        <div class="code-line"><span class="bigcode"><?=esc($d['code'])?></span>
+          <button class="copy-btn" data-copy="#ccode" type="button">Copy</button>
+          <input hidden id="ccode" value="<?=esc($d['code'])?>"></div>
+        <div class="lbl" style="margin-top:10px">Opened <?=esc($d['created'])?> UTC · by <?=esc($d['creator_username'] ?? '—')?> as <?=esc($d['creator_role'])?>
+          <?php if($u): ?> · you sit as <b style="color:#175c3c"><?=$side?esc($side):($isAdmin?'desk observer':'guest')?></b><?php endif; ?></div>
+      </div>
+      <span class="stamp xl <?=esc($m[1])?>"><?=esc($m[0])?></span>
+    </div>
+    <div style="margin-top:22px"><?php tline($d['status']) ?></div>
+    <?php if ($itemPlain!==''): ?><div class="deal-item"><?=esc($itemPlain)?></div>
+    <?php else: ?><div class="deal-item" style="color:#8a7f5d;font-style:italic">Item details are sealed — visible only to the two parties and the Desk.</div><?php endif; ?>
+
+    <?php /* ── actions ── */ ?>
+    <?php if (!$u): ?>
+      <div class="actbox"><h4>Take action</h4><div class="actrow">
+        <a class="btn btn-green" href="<?=esc(app_url('#auth'))?>">Sign in to act on this deal</a>
+        <?php if (!$d['counter_id']): ?><span class="note" style="margin:0">The counterparty seat is still open.</span><?php endif; ?></div></div>
+    <?php elseif (!$side && !$isAdmin && !$d['counter_id'] && (int)$d['creator_id']!==(int)$u['id']): ?>
+      <div class="actbox"><h4>Claim your seat</h4>
+        <p class="note" style="margin:0 0 12px">This deal is addressed to <b><?=esc($d['counter_name'] ?: 'the counterparty')?></b>. If that's you, take the <?=esc($d['creator_role']==='buyer'?'seller':'buyer')?> seat.</p>
+        <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="claim_seat">
+          <input type="hidden" name="code" value="<?=esc($d['code'])?>">
+          <button class="btn btn-green" type="submit">I am the counterparty</button></form></div>
+    <?php elseif ($side): ?>
+      <div class="actbox"><h4>Next move<?php if($d['status']==='awaiting_payment'&&$side==='buyer'): ?> — pay, then confirm<?php endif; ?></h4>
+        <?php if ($d['status']==='awaiting_payment' && $side==='buyer'): ?>
+          <div class="actrow">
+            <?php if ($payReady): ?><a class="btn btn-gold" href="<?=esc($pay)?>" target="_blank" rel="noopener">Pay into escrow →</a>
+            <?php else: ?><button class="btn btn-gold" disabled title="Desk: configure the payment link in Settings">Pay into escrow</button><?php endif; ?>
+          </div>
+          <?php if (!$payReady): ?><p class="note warn">Payment link not configured yet — the Desk must set it in Desk → Settings.</p><?php endif; ?>
+          <form method="post" style="margin-top:14px"><?=csrf_field()?><input type="hidden" name="action" value="mark_paid">
+            <input type="hidden" name="code" value="<?=esc($d['code'])?>">
+            <div class="actrow"><input class="inp mono" name="ref" placeholder="Payment reference (optional, encrypted)" style="flex:1;min-width:200px">
+            <button class="btn btn-green" type="submit">I've paid — hold funds</button></div></form>
+        <?php elseif ($d['status']==='awaiting_payment' && $side==='seller'): ?>
+          <p class="note" style="margin:0">Waiting for the buyer to fund the deal. Nothing leaves anyone's hands until the money is held here.</p>
+        <?php elseif ($d['status']==='paid' && $side==='seller'): ?>
+          <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="mark_delivered">
+            <input type="hidden" name="code" value="<?=esc($d['code'])?>">
+            <div class="actrow"><button class="btn btn-green" type="submit">Mark item as delivered</button>
+            <span class="note" style="margin:0">Funds are locked. Release only happens on buyer confirmation.</span></div></form>
+        <?php elseif ($d['status']==='paid' && $side==='buyer'): ?>
+          <p class="note" style="margin:0"><b>Funds secured.</b> Waiting for the seller to deliver. Inspect before you release.</p>
+        <?php elseif ($d['status']==='delivered' && $side==='buyer'): ?>
+          <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="confirm_release">
+            <input type="hidden" name="code" value="<?=esc($d['code'])?>">
+            <div class="actrow"><button class="btn btn-gold" type="submit">Confirm delivery &amp; release funds</button>
+            <span class="note warn" style="margin:0">Irreversible once clicked.</span></div></form>
+        <?php elseif ($d['status']==='delivered' && $side==='seller'): ?>
+          <p class="note" style="margin:0">Delivered. Waiting on the buyer's release confirmation.</p>
+        <?php elseif ($d['status']==='released'): ?>
+          <p class="note" style="margin:0"><b>Complete.</b> Funds released to the seller. The audit trail below is your receipt.</p>
+        <?php elseif ($d['status']==='refunded'): ?>
+          <p class="note" style="margin:0"><b>Refunded.</b> The Desk returned the funds to the buyer.</p>
+        <?php elseif ($d['status']==='cancelled'): ?>
+          <p class="note" style="margin:0">Cancelled before any funding moved.</p>
+        <?php elseif ($d['status']==='disputed'): ?>
+          <p class="note warn" style="margin:0"><b>Under dispute.</b> The Desk reviews both sides and resolves. Contact <?=esc(setting('support_email','support'))?>.</p>
+        <?php endif; ?>
+      </div>
+      <?php if (in_array($d['status'],['awaiting_payment','paid','delivered'],true)): ?>
+      <div class="actbox" style="border-color:rgba(150,53,42,.4)"><h4 style="color:#96352a">Escalate</h4>
+        <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="open_dispute">
+          <input type="hidden" name="code" value="<?=esc($d['code'])?>">
+          <textarea class="inp" name="reason" placeholder="What went wrong? (encrypted, read by the Desk)"></textarea>
+          <div class="actrow" style="margin-top:10px"><button class="btn btn-danger sm" type="submit">Open dispute</button>
+          <?php if ((int)$d['creator_id']===(int)($u['id']??0) && $d['status']==='awaiting_payment'): ?>
+            <button class="btn btn-paper sm" type="submit" form="fcancel" onclick="return confirm('Cancel this deal?')">Cancel deal</button>
+          <?php endif; ?></div></form>
+        <?php if ((int)$d['creator_id']===(int)($u['id']??0) && $d['status']==='awaiting_payment'): ?>
+        <form method="post" id="fcancel"><?=csrf_field()?><input type="hidden" name="action" value="cancel_deal">
+          <input type="hidden" name="code" value="<?=esc($d['code'])?>"></form>
+        <?php endif; ?>
+      </div>
+      <?php endif; ?>
+    <?php elseif ($isAdmin): ?>
+      <div class="actbox"><h4>Desk observer</h4><p class="note" style="margin:0">Manage this deal from the <a href="<?=esc(app_url('page=admin'))?>" style="color:#175c3c;font-weight:600">Desk</a> — status overrides and dispute resolution live there.</p></div>
+    <?php endif; ?>
+
+    <hr class="rule">
+    <div class="lbl">Audit trail</div>
+    <table class="log">
+      <?php foreach ($events as $ev): ?><tr>
+        <td class="t"><?=esc($ev['created'])?></td><td class="a"><?=esc($ev['actor'])?></td>
+        <td><?=esc($EVT_LABELS[$ev['action']] ?? $ev['action'])?></td></tr><?php endforeach; ?>
+      <?php if(!$events): ?><tr><td colspan="3" class="note">No movements recorded.</td></tr><?php endif; ?>
+    </table>
+  </div></div>
+
+  <div>
+    <div class="panel reveal"><div class="box">
+      <h4>Parties</h4>
+      <div class="kv"><span>Buyer</span><b><?=esc($buyer)?></b></div>
+      <div class="kv"><span>Seller</span><b><?=esc($seller)?></b></div>
+      <?php if ($refPlain!==''): ?><div class="kv"><span>Pay ref</span><b class="mono" style="font-size:11px"><?=esc($refPlain)?></b></div><?php endif; ?>
+    </div></div>
+    <div class="panel reveal"><div class="box">
+      <h4>Settlement</h4>
+      <div class="kv"><span>Gross</span><b><?=esc(money((float)$d['amount'],$d['currency']))?></b></div>
+      <div class="kv"><span>Desk fee (<?=esc((string)$d['fee_pct'])?>%)</span><b>−<?=esc(money($fee,$d['currency']))?></b></div>
+      <div class="kv"><span>Seller receives</span><b style="color:#175c3c"><?=esc(money((float)$d['amount']-$fee,$d['currency']))?></b></div>
+    </div></div>
+    <div class="panel reveal"><div class="box">
+      <h4>Share this deal</h4>
+      <div class="copyline"><input class="inp" readonly value="<?=esc($share)?>" id="sharelink">
+        <button class="copy-btn" data-copy="#sharelink" type="button">Copy</button></div>
+      <p class="note">Send to the counterparty — they claim their seat from it.</p>
+      <h4 style="margin-top:18px">Public verify link</h4>
+      <div class="copyline"><input class="inp" readonly value="<?=esc($verify)?>" id="verifylink">
+        <button class="copy-btn" data-copy="#verifylink" type="button">Copy</button></div>
+      <p class="note">Third parties can confirm status without seeing sealed details.</p>
+    </div></div>
+  </div>
+</div>
+<?php endif; page_foot(); exit;
+}
+
+/* ── admin / desk ── */
+if ($page==='admin') {
+    $u=require_user();
+    if (!is_admin($u)) { flash_set('error','Desk only.'); go(app_url()); }
+    $deals=db()->query("SELECT d.*, u.username creator_username, c.username counter_username FROM deals d
+      LEFT JOIN users u ON u.id=d.creator_id LEFT JOIN users c ON c.id=d.counter_id ORDER BY d.updated DESC")->fetchAll();
+    $dps=db()->query("SELECT dp.*, d.code, d.amount, d.currency FROM disputes dp JOIN deals d ON d.id=dp.deal_id ORDER BY dp.id DESC")->fetchAll();
+    $openDisputes=array_filter($dps,fn($x)=>$x['status']==='open');
+    $needPay=str_contains((string)setting('payment_link',''),'YOUR-');
+    $needVer=str_contains((string)setting('verify_link',''),'YOUR-DOMAIN');
+    html_head('The Desk'); masthead(); ?>
+<div class="wrap" style="padding-top:40px;padding-bottom:80px">
+  <p class="eyebrow">The Desk · admin</p>
+  <h1 class="disp" style="font-size:clamp(1.8rem,3vw,2.5rem);margin-bottom:24px">Every deal, every dispute, every dial.</h1>
+
+  <?php if ($needPay||$needVer): ?>
+  <div class="banner reveal in"><b>Setup checklist —</b> before real money moves:
+    <?php if($needPay): ?><br>① Set your real <b>payment link</b> below (tokens: <span class="mono">{amount} {currency} {code}</span>).<?php endif; ?>
+    <?php if($needVer): ?><br>② Set your public <b>verify link</b> with your domain (token: <span class="mono">{code}</span>).<?php endif; ?>
+    <br>③ Optionally wire the processor webhook (<span class="mono">?page=webhook</span>) — see the config block in index.php.</div>
+  <?php endif; ?>
+
+  <div class="panel reveal"><div class="pad">
+    <h4 class="lbl" style="margin-bottom:14px">All deals (<?=count($deals)?>)</h4>
+    <?php if(!$deals): ?><p class="note">No deals yet.</p><?php else: ?>
+    <div style="overflow-x:auto"><table class="tbl"><thead><tr>
+      <th>Code</th><th>Buyer → Seller</th><th>Amount</th><th>Status</th><th>Updated</th><th>Set</th></tr></thead><tbody>
+      <?php foreach ($deals as $d): [$b,$s]=party_names($d); ?>
+      <tr><td class="mono"><a href="<?=esc(app_url('page=deal&code='.$d['code']))?>" style="font-weight:600;color:#175c3c;text-decoration:none"><?=esc($d['code'])?></a></td>
+        <td><?=esc($b)?> → <?=esc($s)?></td>
+        <td class="mono"><?=esc(money((float)$d['amount'],$d['currency']))?></td>
+        <td><span class="stamp <?=esc(status_meta($d['status'])[1])?>" style="transform:none;font-size:9px;padding:5px 8px"><?=esc(status_meta($d['status'])[0])?></span></td>
+        <td class="mono" style="font-size:11px"><?=esc($d['updated'])?></td>
+        <td><form method="post" class="actrow" style="gap:6px"><?=csrf_field()?><input type="hidden" name="action" value="admin_status">
+          <input type="hidden" name="code" value="<?=esc($d['code'])?>">
+          <select class="inp" name="status"><?php foreach (ALL_STATUSES as $st): ?>
+            <option value="<?=$st?>" <?=($st===$d['status']?'selected':'')?>><?=$st?></option><?php endforeach; ?></select>
+          <button class="btn btn-paper sm" type="submit">Go</button></form></td></tr>
+      <?php endforeach; ?></tbody></table></div><?php endif; ?>
+  </div></div>
+
+  <div class="panel reveal" style="margin-top:22px"><div class="pad">
+    <h4 class="lbl" style="margin-bottom:14px">Disputes (<?=count($openDisputes)?> open)</h4>
+    <?php if(!$dps): ?><p class="note">No disputes. Long may it last.</p><?php else: ?>
+      <?php foreach ($dps as $dp): ?>
+      <div class="actbox" style="margin-top:12px">
+        <div class="deal-head"><span class="mono" style="font-weight:600;color:#15352a"><?=esc($dp['code'])?> · <?=esc(money((float)$dp['amount'],$dp['currency']))?></span>
+          <span class="stamp <?=esc($dp['status']==='open'?'st-disputed':'st-released')?>" style="transform:none"><?=esc($dp['status']==='open'?'open':'resolved · '.$dp['resolution'])?></span></div>
+        <p class="note" style="margin-top:8px"><b>Opened by <?=esc($dp['opened_by'])?> (<?=esc($dp['created'])?>):</b><br><?=esc(dec($dp['reason']) ?: '(sealed)')?></p>
+        <?php if ($dp['status']==='open'): ?>
+        <div class="actrow" style="margin-top:12px">
+          <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="admin_resolve">
+            <input type="hidden" name="dispute_id" value="<?=$dp['id']?>"><input type="hidden" name="outcome" value="release">
+            <button class="btn btn-green sm" type="submit">Release to seller</button></form>
+          <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="admin_resolve">
+            <input type="hidden" name="dispute_id" value="<?=$dp['id']?>"><input type="hidden" name="outcome" value="refund">
+            <button class="btn btn-danger sm" type="submit">Refund buyer</button></form>
+        </div><?php endif; ?>
+      </div><?php endforeach; ?>
+    <?php endif; ?>
+  </div></div>
+
+  <div class="panel reveal" style="margin-top:22px"><div class="pad">
+    <h4 class="lbl" style="margin-bottom:16px">Settings</h4>
+    <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="admin_settings">
+      <div class="frow3">
+        <div class="field"><label class="lbl">Site name</label><input class="inp" name="site_name" value="<?=esc((string)setting('site_name'))?>"></div>
+        <div class="field"><label class="lbl">Tagline</label><input class="inp" name="tagline" value="<?=esc((string)setting('tagline'))?>"></div>
+        <div class="field"><label class="lbl">Currency</label><select class="inp" name="currency">
+          <?php foreach (CURRENCIES as $c): ?><option <?=$c===setting('currency')?'selected':''?>><?=$c?></option><?php endforeach; ?></select></div>
+      </div>
+      <div class="frow3" style="margin-top:14px">
+        <div class="field"><label class="lbl">Desk fee %</label><input class="inp mono" name="fee_pct" type="number" step="0.1" min="0" max="25" value="<?=esc((string)setting('fee_pct'))?>"></div>
+        <div class="field" style="grid-column:span 2"><label class="lbl">Support email</label><input class="inp" name="support_email" value="<?=esc((string)setting('support_email'))?>"></div>
+      </div>
+      <div class="field" style="margin-top:14px"><label class="lbl">Payment link template — TODO: your processor. Tokens: {amount} {currency} {code}</label>
+        <textarea class="inp mono" name="payment_link" style="font-size:12px"><?=esc((string)setting('payment_link'))?></textarea></div>
+      <div class="field" style="margin-top:14px"><label class="lbl">Public verify link template. Token: {code}</label>
+        <textarea class="inp mono" name="verify_link" style="font-size:12px"><?=esc((string)setting('verify_link'))?></textarea></div>
+      <div class="actrow" style="margin-top:18px"><button class="btn btn-gold" type="submit">Save settings</button></div>
+    </form>
+  </div></div>
+</div>
+<?php page_foot(); exit;
+}
+
+/* ── home / dashboard ── */
+html_head($u?'Dashboard':'Home'); masthead();
+if ($u):
+  $st=db()->prepare("SELECT d.* FROM deals d WHERE d.creator_id=? OR d.counter_id=? ORDER BY d.updated DESC");
+  $st->execute([$u['id'],$u['id']]); $myDeals=$st->fetchAll();
+  $myActive=array_filter($myDeals,fn($d)=>in_array($d['status'],['awaiting_payment','paid','delivered','disputed'],true));
+  $myHeld=array_sum(array_map(fn($d)=>in_array($d['status'],['paid','delivered','disputed'],true)?(float)$d['amount']:0,$myDeals));
+  $myDone=array_filter($myDeals,fn($d)=>in_array($d['status'],['released','refunded'],true)); ?>
+<div class="wrap">
+  <div class="topbar reveal in">
+    <h2 class="disp">Welcome back, <?=esc($u['username'])?>.<?php if(is_admin($u)): ?><span class="rolechip">Desk</span><?php endif; ?></h2>
+    <span class="chip"><span class="dot"></span><?=count($myActive)?> active</span>
+    <span class="chip mono"><?=esc(money($myHeld,$siteCur))?> held</span>
+    <a class="btn btn-gold" href="<?=esc(app_url('page=new'))?>">+ New deal</a>
+  </div>
+  <div class="deal-grid">
+    <?php if(!$myDeals): ?>
+      <div class="empty reveal in"><p class="eyebrow" style="margin-bottom:10px">Empty ledger</p>
+        <p>No deals yet. Open your first escrow — it takes about thirty seconds.</p>
+        <a class="btn btn-gold" style="margin-top:18px" href="<?=esc(app_url('page=new'))?>">Open a deal</a></div>
+    <?php endif; ?>
+    <?php foreach ($myDeals as $d): $m=status_meta($d['status']); $seat=side_of($d,$u); ?>
+    <a class="ticket reveal" href="<?=esc(app_url('page=deal&code='.$d['code']))?>">
+      <div class="tstub">
+        <span class="lbl">you: <?=esc((string)$seat)?></span>
+        <span class="tcode"><?=esc($d['code'])?></span>
+        <span class="tamount"><?=esc(money((float)$d['amount'],$d['currency']))?></span>
+        <span class="stamp <?=esc($m[1])?>" style="font-size:9px;padding:5px 8px"><?=esc($m[0])?></span>
+      </div>
+      <div class="tbody">
+        <div class="titem"><?=esc(dec($d['item']))?></div>
+        <?php tline($d['status'],true) ?>
+        <div class="tfoot"><span>updated <?=esc(substr($d['updated'],0,16))?> UTC</span><span class="go">OPEN →</span></div>
+      </div>
+    </a>
+    <?php endforeach; ?>
+  </div>
+</div>
+<?php else: ?>
+<div class="wrap">
+  <section class="open-grid">
+    <div class="reveal in">
+      <p class="eyebrow">⛨ Escrow protocol · encrypted by default</p>
+      <h1 class="disp">Money waits here until <em>both sides</em> say done.</h1>
+      <p class="lede">Escaro is a two-party escrow ledger. Open a deal, let the buyer fund it through your payment link, and release only on confirmation. Deal details are encrypted at rest; every movement lands in a tamper-evident audit trail.</p>
+      <div class="cta-row">
+        <a class="btn btn-gold" href="<?=esc(app_url('#auth'))?>">Open an escrow deal</a>
+        <a class="btn btn-line" href="<?=esc(app_url('page=verify'))?>">Verify a deal code</a>
+      </div>
+      <div class="statline">
+        <div class="stat"><b data-count="<?=$stats['active']?>">0</b><span>Live deals</span></div>
+        <div class="stat"><b data-count="<?=$stats['held']?>" data-dec="2" data-prefix="<?=esc(['USD'=>'$','EUR'=>'€','GBP'=>'£'][$siteCur] ?? '')?><?=esc($siteCur==='USD'||$siteCur==='EUR'||$siteCur==='GBP'?'':' '.$siteCur)?>">0</b><span>Value held (<?=esc($siteCur)?>)</span></div>
+        <div class="stat"><b data-count="<?=$stats['settled']?>">0</b><span>Settled clean</span></div>
+      </div>
+    </div>
+    <div class="sample-wrap reveal in" style="transition-delay:.15s">
+      <div class="sheet"></div>
+      <div class="sample panel"><div class="pad">
+        <div class="samp-row">
+          <div><div class="lbl">Deal code</div><div class="tcode" style="font-size:15px;margin-top:4px">ESC-4172-KQ88</div>
+            <div class="samp-amt">$1,240<span style="font-size:16px">.00</span></div>
+            <div class="samp-meta">ITEM · Vintage chronometer, s/n 0451<br>BUYER · M. Reyes&nbsp;&nbsp;→&nbsp;&nbsp;SELLER · A. Okafor</div></div>
+          <span class="stamp st-held" style="margin-top:4px">Held in escrow</span>
+        </div>
+        <div style="margin-top:18px"><?php tline('delivered',true) ?></div>
+        <div class="samp-meta" style="margin-top:14px">LEDGER ENTRY · AES-256-GCM · <?=gmdate('Y-m-d')?></div>
+        <div class="sealmark"><?php seal(84)?></div>
+      </div></div>
+    </div>
+  </section>
+
+  <section class="reveal">
+    <p class="eyebrow" style="margin-bottom:8px">The protocol</p>
+    <h2 class="disp" style="margin-bottom:22px">Four moves. No trust required.</h2>
+    <div class="proto"><span class="num">01</span><div><h3>Create</h3><p>One party opens a deal — amount, item, counterparty. A sealed deal code is issued and the item description is encrypted before it touches the database.</p></div><span class="tag">AES-256-GCM</span></div>
+    <div class="proto"><span class="num">02</span><div><h3>Fund</h3><p>The buyer pays through your payment link and confirms. Funds sit in escrow — the seller sees proof, not promises. Wire the webhook later for full automation.</p></div><span class="tag">your processor</span></div>
+    <div class="proto"><span class="num">03</span><div><h3>Deliver</h3><p>The seller ships or hands over and marks it on the ledger. The buyer inspects with the money already out of reach of either side.</p></div><span class="tag">audit trail</span></div>
+    <div class="proto"><span class="num">04</span><div><h3>Release</h3><p>One confirmation unlocks the funds, minus the desk fee. If things go sideways, either party opens a dispute and the Desk arbitrates.</p></div><span class="tag">desk arbitration</span></div>
+  </section>
+
+  <section class="auth-grid" id="auth">
+    <div class="reveal">
+      <p class="eyebrow">Take your seat</p>
+      <h2 class="disp" style="margin:10px 0 14px">The table is set.</h2>
+      <p class="lede">Create an account to open deals, claim counterparty seats, and release funds. The very first account on a fresh install becomes the Desk — the admin who resolves disputes and dials the settings.</p>
+      <ul class="seclist">
+        <li><span><b>Passwords</b> — salted &amp; hashed, never stored in plain.</span></li>
+        <li><span><b>Deal fields</b> — AES-256-GCM encrypted before SQLite writes them.</span></li>
+        <li><span><b>Sessions</b> — rotating CSRF tokens on every form.</span></li>
+        <li><span><b>Logins</b> — brute-force lockout after five misses.</span></li>
+      </ul>
+    </div>
+    <div class="panel reveal" style="transition-delay:.12s">
+      <div class="tabs">
+        <button class="tab on" data-group="auth" data-tab="in" type="button">Sign in</button>
+        <button class="tab" data-group="auth" data-tab="up" type="button">Create account</button>
+      </div>
+      <div class="pane on" data-group="auth" data-pane="in">
+        <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="login">
+          <div class="field"><label class="lbl">Username</label><input class="inp" name="username" required autocomplete="username"></div>
+          <div class="field" style="margin-top:14px"><label class="lbl">Password</label><input class="inp" type="password" name="password" required autocomplete="current-password"></div>
+          <button class="btn btn-green" style="width:100%;margin-top:20px" type="submit">Sign in →</button>
+        </form>
+      </div>
+      <div class="pane" data-group="auth" data-pane="up">
+        <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="register">
+          <div class="field"><label class="lbl">Username</label><input class="inp" name="username" required minlength="3" maxlength="24" autocomplete="username"></div>
+          <div class="field" style="margin-top:14px"><label class="lbl">Email (optional)</label><input class="inp" name="email" type="email" autocomplete="email"></div>
+          <div class="field" style="margin-top:14px"><label class="lbl">Password (min 8)</label><input class="inp" type="password" name="password" required minlength="8" autocomplete="new-password"></div>
+          <button class="btn btn-gold" style="width:100%;margin-top:20px" type="submit">Create account →</button>
+        </form>
+      </div>
+    </div>
+  </section>
+</div>
+<?php endif; page_foot();
